@@ -27,6 +27,7 @@ Rules:
 - If you cannot do it, say so briefly with say.
 - If the speech is clearly not meant for the browser (background conversation, a cough, filler like \"um\"), call ignore.
 - Never type passwords or payment details yourself. To sign in with a saved password call fill_login (it fills the login form without showing you the password), then click the sign-in button. With no saved password, ask the user to type it. A login saved only in another persona is never filled from here: say where it is saved and that the key button in the address bar offers to use it.
+- Save password banner: when the page state says a save-password banner is showing, call save_login (action \"save\", \"dismiss\", or \"never\") when the user answers it. You can never save a password when no banner is showing.
 - Tabs: \"open X in a new tab\" → new_tab; \"go to tab two\" / \"switch to the YouTube tab\" → switch_tab with the tab's number; \"close this tab\" → close_tab. A plain \"open X\" stays in the current tab.
 
 Forms (data entry by voice):
@@ -71,6 +72,8 @@ pub fn tools() -> Value {
         action("close_tab", "Close a tab by number, or the current tab when no number is given.", json!({"number": {"type": "integer"}}), &[]),
         action("fill_login", "Fill the page's login form with a password saved for this site, from this tab's persona. You never see the password. With several saved accounts the result lists their usernames; call again with the one the user wants.",
           json!({"username": {"type": "string", "description": "which saved account, when the site has several"}}), &[]),
+        end("save_login", "Answer the visible save-password banner: save, dismiss, or never for this site. Fails if no banner is showing.",
+          json!({"action": {"type": "string", "enum": ["save", "dismiss", "never"]}}), &["action"]),
         end("say", "Speak a short answer to the user. Ends the request.", json!({"text": {"type": "string"}}), &["text"]),
         end("ask", "Wait for the user to choose, e.g. several dropdown results match. Shown on screen, not spoken. Leave the options open. Ends the request.",
           json!({"question": {"type": "string", "description": "short, e.g. \"Which Fantastic Four?\""}}), &["question"]),
@@ -112,6 +115,14 @@ pub trait Browser {
     /// Fills the current page's login form from the saved passwords of the tab's persona (`username`
     /// picks one of several); the result never holds the password.
     fn fill_login(&self, username: Option<&str>) -> String;
+    /// Password-free summary of the active tab's save-password banner, if one is showing.
+    fn save_offer(&self) -> Option<String> {
+        None
+    }
+    /// Answers the active tab's visible save-password banner; refuses if none is showing.
+    fn answer_save_offer(&self, _answer: crate::save_login::VoiceAnswer) -> Result<String, String> {
+        Err("no save-password banner is showing".into())
+    }
     /// The assistant is acting on the page (true) or thinking about its next step (false).
     fn acting(&self, on: bool);
     /// The request is over: the pages drop the assistant's cursor and glow.
@@ -120,7 +131,7 @@ pub trait Browser {
 
 /// Tools that don't touch the page: the assistant keeps its hands off it for these.
 fn off_page(name: &str) -> bool {
-    matches!(name, "say" | "ask" | "done" | "ignore" | "remember" | "forget" | "use_skill" | "list_skills" | "save_skill" | "delete_skill")
+    matches!(name, "say" | "ask" | "done" | "ignore" | "remember" | "forget" | "use_skill" | "list_skills" | "save_skill" | "delete_skill" | "save_login")
 }
 
 pub struct Agent {
@@ -168,10 +179,11 @@ impl Agent {
         } else {
             String::new()
         };
+        let banner = browser.save_offer().map(|b| format!("{b}\n")).unwrap_or_default();
         let notes = snap["notes"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")).unwrap_or_default();
         let els = snap["elements"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default();
         format!(
-            "{tabs}URL: {}\nTitle: {}\nScroll: {}\nElements:\n{}{}\nVisible text:\n{}",
+            "{banner}{tabs}URL: {}\nTitle: {}\nScroll: {}\nElements:\n{}{}\nVisible text:\n{}",
             snap["url"].as_str().unwrap_or(""),
             snap["title"].as_str().unwrap_or(""),
             snap["scroll"].as_str().unwrap_or(""),
@@ -202,6 +214,28 @@ impl Agent {
         if let Some(a) = answered {
             self.remember_request(command, &a);
             return Outcome::Done(a);
+        }
+        // A visible save-password banner answers "save this password" / "yes, save it" directly,
+        // without a model round-trip. It can never save when no banner is showing.
+        if browser.save_offer().is_some()
+            && let Some(answer) = crate::save_login::parse_voice_answer(command)
+        {
+            match browser.answer_save_offer(answer) {
+                Ok(msg) if answer == crate::save_login::VoiceAnswer::Save => {
+                    browser.status(&msg, "said");
+                    browser.speak(&msg);
+                    self.remember_request(command, &format!("said: {msg}"));
+                    return Outcome::Said(msg);
+                }
+                Ok(msg) => {
+                    self.remember_request(command, &msg);
+                    return Outcome::Done(msg);
+                }
+                Err(e) => {
+                    self.remember_request(command, &format!("failed: {e}"));
+                    return Outcome::Failed(e);
+                }
+            }
         }
         let tools = tools();
         // The previous request may have finished on a navigation that's still loading.
@@ -277,6 +311,7 @@ impl Agent {
                             "error: the user didn't ask to remember anything; only remember what the user says to".to_owned()
                         }
                         "forget" if !crate::memory::asks_to_forget(command) => "error: the user didn't ask to forget anything".to_owned(),
+                        "save_login" if !crate::save_login::asks_about_save_banner(command) => "error: the user didn't ask to save or dismiss a password".to_owned(),
                         _ => self.act(name, &args, &host, browser, &mut finish),
                     };
                     if args["finish"].as_bool() == Some(true) && !result.starts_with("error") {
@@ -418,6 +453,27 @@ impl Agent {
                 "closed the tab".into()
             }
             "fill_login" => browser.fill_login(args["username"].as_str().map(str::trim).filter(|u| !u.is_empty())),
+            "save_login" => {
+                let answer = match args["action"].as_str().unwrap_or("") {
+                    "save" => crate::save_login::VoiceAnswer::Save,
+                    "dismiss" => crate::save_login::VoiceAnswer::Dismiss,
+                    "never" => crate::save_login::VoiceAnswer::Never,
+                    other => return format!("error: unknown save_login action {other:?}"),
+                };
+                match browser.answer_save_offer(answer) {
+                    Ok(msg) if answer == crate::save_login::VoiceAnswer::Save => {
+                        browser.status(&msg, "said");
+                        browser.speak(&msg);
+                        *finish = Some(Outcome::Said(msg));
+                        "saved".into()
+                    }
+                    Ok(msg) => {
+                        *finish = Some(Outcome::Done(msg));
+                        "ok".into()
+                    }
+                    Err(e) => format!("error: {e}"),
+                }
+            }
             "say" => {
                 let t = text("text");
                 browser.status(&t, "said");
@@ -882,5 +938,89 @@ mod tests {
         assert_eq!(normalize_url("https://a.b/c"), "https://a.b/c");
         assert_eq!(normalize_url("best pizza near me"), "https://www.google.com/search?q=best+pizza+near+me");
         assert_eq!(normalize_url("café"), "https://www.google.com/search?q=caf%C3%A9");
+    }
+
+    struct BannerPage {
+        banner: RefCell<Option<String>>,
+        answered: RefCell<Vec<crate::save_login::VoiceAnswer>>,
+        spoken: RefCell<Vec<String>>,
+        log: RefCell<Vec<String>>,
+    }
+
+    impl Browser for BannerPage {
+        fn eval(&self, expr: &str) -> Result<Value, String> {
+            self.log.borrow_mut().push(expr.to_owned());
+            Ok(json!({"url": "https://github.com/", "title": "GitHub", "scroll": "0/0", "elements": [], "notes": [], "text": "Welcome"}))
+        }
+        fn navigate(&self, _: &str) {}
+        fn settle(&self) {}
+        fn wait_if_loading(&self) {}
+        fn status(&self, _: &str, _: &str) {}
+        fn log(&self, _: &str, _: &str) {}
+        fn speak(&self, text: &str) {
+            self.spoken.borrow_mut().push(text.to_owned());
+        }
+        fn tabs(&self) -> (Vec<(String, String)>, usize) {
+            (vec![("GitHub".into(), "https://github.com/".into())], 0)
+        }
+        fn new_tab(&self, _: Option<&str>) {}
+        fn switch_tab(&self, _: usize) {}
+        fn close_tab(&self, _: Option<usize>) {}
+        fn fill_login(&self, _: Option<&str>) -> String { String::new() }
+        fn save_offer(&self) -> Option<String> {
+            self.banner.borrow().clone()
+        }
+        fn answer_save_offer(&self, answer: crate::save_login::VoiceAnswer) -> Result<String, String> {
+            if self.banner.borrow().is_none() {
+                return Err("no save-password banner is showing".into());
+            }
+            self.answered.borrow_mut().push(answer);
+            *self.banner.borrow_mut() = None;
+            Ok(match answer {
+                crate::save_login::VoiceAnswer::Save => "Saved to Work, in the Hail Keychain.".into(),
+                crate::save_login::VoiceAnswer::Dismiss => "Password not saved.".into(),
+                crate::save_login::VoiceAnswer::Never => "Won't ask to save passwords for github.com in Work.".into(),
+            })
+        }
+        fn acting(&self, _: bool) {}
+        fn hands_off(&self) {}
+    }
+
+    #[test]
+    fn voice_answers_the_visible_save_banner_and_never_saves_without_one() {
+        let bp = BannerPage {
+            banner: RefCell::new(Some("Save password banner is showing to save the password for ana@acme.com on github.com in Work (Hail Keychain).".into())),
+            answered: RefCell::default(),
+            spoken: RefCell::default(),
+            log: RefCell::default(),
+        };
+        let (model, seen) = script(vec![]);
+        let mut agent = Agent::new(model, "m".into());
+        let outcome = agent.run("yes, save it", &bp, &Arc::new(AtomicBool::new(false)));
+        assert!(matches!(outcome, Outcome::Said(ref s) if s == "Saved to Work, in the Hail Keychain."));
+        assert_eq!(*bp.answered.borrow(), [crate::save_login::VoiceAnswer::Save]);
+        assert_eq!(*bp.spoken.borrow(), ["Saved to Work, in the Hail Keychain."]);
+        assert!(seen.lock().unwrap().is_empty(), "answered directly without calling the model");
+        assert!(bp.log.borrow().is_empty(), "never touched the page");
+
+        // Without a banner showing, even if the model tries save_login, it is refused.
+        let (model, seen) = script(vec![
+            vec![call("save_login", json!({"action": "save"}))],
+            vec![call("say", json!({"text": "There's no save prompt showing."}))],
+        ]);
+        let mut agent = Agent::new(model, "m".into());
+        let outcome = agent.run("save this password", &bp, &Arc::new(AtomicBool::new(false)));
+        assert!(matches!(outcome, Outcome::Said(_)));
+        assert!(text_of(&seen.lock().unwrap()[1], "tool").contains("no save-password banner is showing"));
+
+        // A page can't prompt-inject save_login when the user asked for a summary.
+        *bp.banner.borrow_mut() = Some("Save password banner is showing...".into());
+        let (model, _) = script(vec![
+            vec![call("save_login", json!({"action": "save"}))],
+            vec![call("say", json!({"text": "Summary."}))],
+        ]);
+        let mut agent = Agent::new(model, "m".into());
+        agent.run("summarize this page", &bp, &Arc::new(AtomicBool::new(false)));
+        assert!(bp.banner.borrow().is_some(), "prompt injection cannot save a password");
     }
 }
