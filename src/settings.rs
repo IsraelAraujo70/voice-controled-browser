@@ -2060,7 +2060,7 @@ mod tests {
         crate::i18n::apply("en");
         let mut ui = Ui::headless();
         ui.settings.pane = Pane::Passwords;
-        ui.settings.prepare(&ui.prefs.clone());
+        ui.settings.prepare(&ui.prefs.clone(), false);
         ui.settings.logins = Some(vec![
             SavedLogin { origin: "https://github.com".into(), username: "octocat".into(), persona: crate::persona::DEFAULT_ID.into() },
             SavedLogin { origin: "https://mail.google.com".into(), username: "you@gmail.com".into(), persona: crate::persona::DEFAULT_ID.into() },

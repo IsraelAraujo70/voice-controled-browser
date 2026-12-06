@@ -27,7 +27,7 @@ Rules:
 - If you cannot do it, say so briefly with say.
 - If the speech is clearly not meant for the browser (background conversation, a cough, filler like \"um\"), call ignore.
 - Never type passwords or payment details yourself. To sign in with a saved password call fill_login (it fills the login form without showing you the password), then click the sign-in button. With no saved password, ask the user to type it. A login saved only in another persona is never filled from here: say where it is saved and that the key button in the address bar offers to use it.
-- Tabs: \"open X in a new tab\" → new_tab; \"go to tab two\" / \"switch to the YouTube tab\" → switch_tab with the tab's number; \"close this tab\" → close_tab. A plain \"open X\" stays in the current tab.
+- Tabs: \"open X in a new tab\" → new_tab; \"go to tab two\" / \"switch to the YouTube tab\" → switch_tab with the tab's number; \"close this tab\" → close_tab; \"pin this\" / \"unpin this\" → pin_tab with on=true or on=false. A plain \"open X\" stays in the current tab.
 
 Forms (data entry by voice):
 - The user dictates fields, one or several per sentence, usually as field name + value: \"issue number twelve\", \"grade nine point eight, price twenty five\". Match each field by its label and fill it with type_text; several fields in one sentence means several type_text calls in the same response, all with finish=true (unless the sentence also says next/save, below). A whole record in one sentence (\"title code fan two, issue twelve, grade nine point eight, price twenty five, next\") is one request: fill everything it names, then save because it said next. Save ONLY when the user said next/save/submit; a sentence that only dictates fields never saves, the user may still be checking them.
@@ -69,6 +69,8 @@ pub fn tools() -> Value {
         action("new_tab", "Open a new tab, optionally at a URL, and switch to it.", json!({"url": {"type": "string"}}), &[]),
         action("switch_tab", "Switch to a tab by its number in the tab list.", json!({"number": {"type": "integer"}}), &["number"]),
         action("close_tab", "Close a tab by number, or the current tab when no number is given.", json!({"number": {"type": "integer"}}), &[]),
+        action("pin_tab", "Pin or unpin the current tab in its persona. Pinned tabs stay across relaunches and ⌘W.",
+          json!({"on": {"type": "boolean", "description": "true to pin the current tab, false to unpin it"}}), &["on"]),
         action("fill_login", "Fill the page's login form with a password saved for this site, from this tab's persona. You never see the password. With several saved accounts the result lists their usernames; call again with the one the user wants.",
           json!({"username": {"type": "string", "description": "which saved account, when the site has several"}}), &[]),
         end("say", "Speak a short answer to the user. Ends the request.", json!({"text": {"type": "string"}}), &["text"]),
@@ -90,6 +92,14 @@ pub fn tools() -> Value {
     ])
 }
 
+/// One tab's summary published to the agent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TabInfo {
+    pub title: String,
+    pub url: String,
+    pub pinned: bool,
+}
+
 /// What the agent needs from the window, implemented on the UI thread.
 pub trait Browser {
     /// Evaluates a JS expression in the page and returns its JSON result.
@@ -103,12 +113,14 @@ pub trait Browser {
     /// Adds a line to the assistant conversation (role: step, done, said, ask, error, note).
     fn log(&self, role: &str, text: &str);
     fn speak(&self, text: &str);
-    /// Title and URL of every tab, and the index of the current one.
-    fn tabs(&self) -> (Vec<(String, String)>, usize);
+    /// Title, URL and pin state of every tab, and the index of the current one.
+    fn tabs(&self) -> (Vec<TabInfo>, usize);
     fn new_tab(&self, url: Option<&str>);
     /// Switches to the tab at this 0-based position.
     fn switch_tab(&self, index: usize);
     fn close_tab(&self, index: Option<usize>);
+    /// Pins (`on = true`) or unpins (`on = false`) the current tab in its persona.
+    fn pin_tab(&self, on: bool) -> String;
     /// Fills the current page's login form from the saved passwords of the tab's persona (`username`
     /// picks one of several); the result never holds the password.
     fn fill_login(&self, username: Option<&str>) -> String;
@@ -158,11 +170,20 @@ impl Agent {
             Err(e) => return format!("(could not read the page: {e})"),
         };
         let (tabs, current) = browser.tabs();
-        let tabs = if tabs.len() > 1 {
+        let tabs = if tabs.len() > 1 || tabs.iter().any(|t| t.pinned) {
             let list: Vec<String> = tabs
                 .iter()
                 .enumerate()
-                .map(|(i, (title, url))| format!("{}. {} — {}{}", i + 1, if title.is_empty() { "Untitled" } else { title }, url, if i == current { " (current)" } else { "" }))
+                .map(|(i, t)| {
+                    format!(
+                        "{}. {}{} — {}{}",
+                        i + 1,
+                        if t.pinned { "[pinned] " } else { "" },
+                        if t.title.is_empty() { "Untitled" } else { &t.title },
+                        t.url,
+                        if i == current { " (current)" } else { "" }
+                    )
+                })
                 .collect();
             format!("Tabs:\n{}\n", list.join("\n"))
         } else {
@@ -207,7 +228,7 @@ impl Agent {
         // The previous request may have finished on a navigation that's still loading.
         browser.wait_if_loading();
         let (tabs, current) = browser.tabs();
-        let host = tabs.get(current).map(|(_, url)| memory::host_of(url)).unwrap_or_default();
+        let host = tabs.get(current).map(|t| memory::host_of(&t.url)).unwrap_or_default();
         let (context, skill) = {
             let mut m = self.memory.lock().unwrap();
             // A new or continued conversation hands the agent its earlier requests.
@@ -417,6 +438,10 @@ impl Agent {
                 browser.close_tab(n);
                 "closed the tab".into()
             }
+            "pin_tab" => {
+                let on = args["on"].as_bool().unwrap_or(true);
+                browser.pin_tab(on)
+            }
             "fill_login" => browser.fill_login(args["username"].as_str().map(str::trim).filter(|u| !u.is_empty())),
             "say" => {
                 let t = text("text");
@@ -448,7 +473,7 @@ impl Agent {
             "use_skill" => {
                 // The site now: an earlier step this request may have opened the skill's site.
                 let (tabs, current) = browser.tabs();
-                let now = tabs.get(current).map_or(host.to_owned(), |(_, url)| memory::host_of(url));
+                let now = tabs.get(current).map_or(host.to_owned(), |t| memory::host_of(&t.url));
                 self.memory.lock().unwrap().use_skill(&text("name"), &now).unwrap_or_else(|e| e)
             }
             "list_skills" => self.memory.lock().unwrap().list_skills(),
@@ -557,7 +582,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{Agent, Browser, Outcome};
+    use super::{Agent, Browser, Outcome, TabInfo};
     use crate::providers::ChatProvider;
 
     /// A model that always clicks the first element, finishing the request with it or not.
@@ -611,12 +636,16 @@ mod tests {
             self.lines.borrow_mut().push(format!("{role}: {text}"));
         }
         fn speak(&self, _: &str) {}
-        fn tabs(&self) -> (Vec<(String, String)>, usize) {
-            (vec![("Example".into(), "https://www.example.com/form".into())], 0)
+        fn tabs(&self) -> (Vec<TabInfo>, usize) {
+            (vec![TabInfo { title: "Example".into(), url: "https://www.example.com/form".into(), pinned: false }], 0)
         }
         fn new_tab(&self, _: Option<&str>) {}
         fn switch_tab(&self, _: usize) {}
         fn close_tab(&self, _: Option<usize>) {}
+        fn pin_tab(&self, on: bool) -> String {
+            self.log.borrow_mut().push(format!("pin_tab({on})"));
+            if on { "pinned the tab".into() } else { "unpinned the tab".into() }
+        }
         fn fill_login(&self, _: Option<&str>) -> String {
             String::new()
         }
@@ -882,5 +911,57 @@ mod tests {
         assert_eq!(normalize_url("https://a.b/c"), "https://a.b/c");
         assert_eq!(normalize_url("best pizza near me"), "https://www.google.com/search?q=best+pizza+near+me");
         assert_eq!(normalize_url("café"), "https://www.google.com/search?q=caf%C3%A9");
+    }
+
+    #[test]
+    fn pin_tab_tool_pins_and_unpins_and_page_state_marks_pinned_tabs() {
+        let all_tools = super::tools();
+        let pin_tool = all_tools.as_array().unwrap().iter().find(|t| t["function"]["name"] == "pin_tab").expect("pin_tab tool exists");
+        assert_eq!(pin_tool["function"]["parameters"]["required"], json!(["on", "finish"]));
+
+        let (model, _) = script(vec![
+            vec![call("pin_tab", json!({"on": true, "finish": true}))],
+            vec![call("pin_tab", json!({"on": false, "finish": true}))],
+        ]);
+        let mut agent = Agent::new(model, "m".into());
+        let (outcome, log, _) = go(&mut agent, "pin this");
+        assert!(matches!(outcome, Outcome::Done(ref s) if s == "Pinned the tab"));
+        assert!(log.iter().any(|e| e == "pin_tab(true)"), "{log:?}");
+
+        let (outcome, log, _) = go(&mut agent, "unpin this");
+        assert!(matches!(outcome, Outcome::Done(ref s) if s == "Unpinned the tab"));
+        assert!(log.iter().any(|e| e == "pin_tab(false)"), "{log:?}");
+
+        struct PinnedBrowser;
+        impl Browser for PinnedBrowser {
+            fn eval(&self, _: &str) -> Result<Value, String> {
+                Ok(json!({"url": "https://mail.google.com/", "title": "Gmail", "scroll": "0/0", "elements": [], "notes": [], "text": ""}))
+            }
+            fn navigate(&self, _: &str) {}
+            fn settle(&self) {}
+            fn wait_if_loading(&self) {}
+            fn status(&self, _: &str, _: &str) {}
+            fn log(&self, _: &str, _: &str) {}
+            fn speak(&self, _: &str) {}
+            fn tabs(&self) -> (Vec<TabInfo>, usize) {
+                (
+                    vec![
+                        TabInfo { title: "Gmail".into(), url: "https://mail.google.com/".into(), pinned: true },
+                        TabInfo { title: "Hacker News".into(), url: "https://news.ycombinator.com/".into(), pinned: false },
+                    ],
+                    0,
+                )
+            }
+            fn new_tab(&self, _: Option<&str>) {}
+            fn switch_tab(&self, _: usize) {}
+            fn close_tab(&self, _: Option<usize>) {}
+            fn pin_tab(&self, _: bool) -> String { String::new() }
+            fn fill_login(&self, _: Option<&str>) -> String { String::new() }
+            fn acting(&self, _: bool) {}
+            fn hands_off(&self) {}
+        }
+        let state = Agent::page_state(&PinnedBrowser);
+        assert!(state.contains("1. [pinned] Gmail — https://mail.google.com/ (current)"), "{state}");
+        assert!(state.contains("2. Hacker News — https://news.ycombinator.com/"), "{state}");
     }
 }
