@@ -14,6 +14,7 @@ mod audio;
 mod chrome;
 mod config;
 mod fill;
+mod groups;
 mod i18n;
 mod history;
 mod library;
@@ -68,6 +69,8 @@ pub struct Shared {
     pub loading: AtomicBool,
     /// Title and URL of each tab and the active index, for the agent.
     pub tabs: Mutex<(Vec<(String, String)>, usize)>,
+    /// Rich tab/group/persona state published for `agent::Agent::page_state`.
+    pub browser_state: Mutex<agent::BrowserState>,
     /// Origins with a saved password and the personas that have one there (no passwords, no
     /// usernames), so page loads never touch the Keychain.
     pub login_origins: Mutex<HashMap<String, Vec<String>>>,
@@ -230,6 +233,10 @@ impl Browser for PageHandle {
         self.0.tabs.lock().unwrap().clone()
     }
 
+    fn browser_state(&self) -> agent::BrowserState {
+        self.0.browser_state.lock().unwrap().clone()
+    }
+
     fn new_tab(&self, url: Option<&str>) {
         self.0.loading.store(true, Ordering::Relaxed);
         let url = url.map(str::to_owned);
@@ -242,6 +249,37 @@ impl Browser for PageHandle {
 
     fn close_tab(&self, index: Option<usize>) {
         self.0.ui(move |ui, _| ui.close(index.unwrap_or(ui.active)));
+    }
+
+    fn group_tabs(&self, name: &str, tabs: Option<&[usize]>) -> String {
+        let (tx, rx) = mpsc::channel();
+        let name = name.to_owned();
+        let tabs = tabs.map(|t| t.to_vec());
+        self.0.ui(move |ui, rtx| {
+            let msg = ui.group_tabs(&name, tabs.as_deref(), rtx);
+            let _ = tx.send(msg);
+        });
+        self.ask_ui(rx, Duration::from_secs(8)).unwrap_or_else(|e| format!("error: {e}"))
+    }
+
+    fn open_group(&self, name: &str) -> String {
+        let (tx, rx) = mpsc::channel();
+        let name = name.to_owned();
+        self.0.ui(move |ui, rtx| {
+            let msg = ui.open_group_by_name(&name, rtx);
+            let _ = tx.send(msg);
+        });
+        self.ask_ui(rx, Duration::from_secs(8)).unwrap_or_else(|e| format!("error: {e}"))
+    }
+
+    fn close_group(&self, name: &str) -> String {
+        let (tx, rx) = mpsc::channel();
+        let name = name.to_owned();
+        self.0.ui(move |ui, rtx| {
+            let msg = ui.close_group_by_name(&name, rtx);
+            let _ = tx.send(msg);
+        });
+        self.ask_ui(rx, Duration::from_secs(8)).unwrap_or_else(|e| format!("error: {e}"))
     }
 
     fn fill_login(&self, username: Option<&str>) -> String {
@@ -692,6 +730,13 @@ fn main() {
         }
     }
     let simulating = !simulated.is_empty();
+    // A self-contained `--simulate` fixture directory (e.g. `tests/fixtures/groups/`) may ship a
+    // read-only `tabs.json` beside its WAVs to seed closed groups without touching real user data.
+    let sim_tabs_file = simulated
+        .first()
+        .and_then(|f| std::path::Path::new(f).parent())
+        .map(|d| d.join("tabs.json"))
+        .filter(|p| p.is_file());
     let headless = !rune_args.is_empty();
     if simulating {
         // SAFETY: set before any other thread starts (GPU prewarm and the history saver come later).
@@ -731,6 +776,7 @@ fn main() {
         working: AtomicBool::new(false),
         loading: AtomicBool::new(true),
         tabs: Mutex::new((Vec::new(), 0)),
+        browser_state: Mutex::new(agent::BrowserState::default()),
         login_origins: Mutex::new(Default::default()),
         // A simulated run (tests, CI) keeps its conversations and memories to itself.
         memory: Arc::new(Mutex::new(if simulating { memory::Store::default() } else { memory::Store::open(&config::dir()) })),
@@ -800,25 +846,61 @@ fn main() {
             }
         }
         let urls = urls.clone();
+        let sim_tabs_file = sim_tabs_file.clone();
         if let Some(app) = shared.app.get() {
             app.update(move |ui, tx| {
                 if let Some(e) = &mic_error {
                     ui.set_status(tr_with("mic.unavailable", &[("error", e)]), Kind::Error, tx);
                 }
                 ui.mic_error = mic_error;
-                let saved = (!ui.simulating && ui.prefs.restore_tabs).then(session::Session::load).flatten();
-                let first_launch_empty = !config::Config::exists() && saved.is_none() && settings::is_empty_hail(&ui.prefs, &ui.shared.library);
-                // Restored tabs come first, in order: each reopens in the persona it was in.
-                let restored = saved.clone().filter(|s| !s.tabs.is_empty());
-                let (startup, active) = session::startup_tabs(urls, std::mem::take(&mut ui.launch_urls), ui.prefs.restore_tabs, ui.simulating, saved);
+                let persist_ok = !groups::persistence_disabled(ui.simulating);
+                let tabs_file = if persist_ok {
+                    groups::TabsFile::load()
+                } else if ui.simulating {
+                    sim_tabs_file.as_deref().and_then(groups::TabsFile::load_from)
+                } else {
+                    None
+                };
+                let (saved_tabs, saved_active) = tabs_file
+                    .as_ref()
+                    .filter(|_| persist_ok && ui.prefs.restore_tabs)
+                    .map(|f| f.restored_tabs(&ui.prefs.personas))
+                    .unwrap_or_default();
+                if let Some(f) = &tabs_file {
+                    ui.restore_groups_from(f);
+                }
+                let saved_session = if !saved_tabs.is_empty() {
+                    Some(session::Session {
+                        tabs: saved_tabs.iter().map(|(_, t)| t.url.clone()).collect(),
+                        active: saved_active,
+                        personas: saved_tabs.iter().map(|(p, _)| p.clone()).collect(),
+                    })
+                } else {
+                    (persist_ok && ui.prefs.restore_tabs).then(session::Session::load).flatten()
+                };
+                let first_launch_empty = !config::Config::exists()
+                    && saved_session.is_none()
+                    && tabs_file.is_none()
+                    && settings::is_empty_hail(&ui.prefs, &ui.shared.library);
+                // Restored tabs come first, in order: each reopens in the persona (and group) it was in.
+                let restored = saved_session.clone().filter(|s| !s.tabs.is_empty());
+                let (startup, active) = session::startup_tabs(urls, std::mem::take(&mut ui.launch_urls), ui.prefs.restore_tabs, !persist_ok, saved_session);
                 let first = ui.active_persona();
                 let mut active_id = None;
                 for (i, u) in startup.into_iter().enumerate() {
-                    let persona = restored.as_ref().and_then(|s| s.persona(i)).map_or(first.clone(), str::to_owned);
-                    if ui.open_tab_in(Some(u), &persona, false, tx) && i == active {
+                    let meta = saved_tabs.get(i);
+                    let persona = meta
+                        .map(|(p, _)| p.clone())
+                        .or_else(|| restored.as_ref().and_then(|s| s.persona(i)).map(str::to_owned))
+                        .unwrap_or_else(|| first.clone());
+                    let group = meta.and_then(|(_, t)| t.group.clone());
+                    let title = meta.map(|(_, t)| t.title.clone()).filter(|s| !s.is_empty());
+                    let icon = meta.map(|(_, t)| t.icon.clone()).filter(|s| !s.is_empty());
+                    if ui.open_tab_with(Some(u), &persona, group, title, icon, false, tx) && i == active {
                         active_id = Some(ui.active_id());
                     }
                 }
+                ui.reconcile_groups();
                 // Tabs sit in their persona's section, so the one to show is found by id, not slot.
                 let at = active_id.and_then(|id| ui.tabs.iter().position(|t| t.id == id)).unwrap_or(0);
                 ui.select(at.min(ui.tabs.len().saturating_sub(1)));

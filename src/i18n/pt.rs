@@ -385,4 +385,14 @@ pub const TABLE: super::Table = &[
     ("fill.open_in", "Abrir em {persona}"),
     ("fill.fill_anyway", "Preencher Aqui Mesmo"),
     ("fill.cancel", "Cancelar"),
+    // ── Tab groups (src/ui.rs)
+    ("group.collapse", "Recolher Grupo"),
+    ("group.expand", "Expandir Grupo"),
+    ("group.open", "Abrir Grupo"),
+    ("group.close", "Fechar Grupo"),
+    ("group.delete", "Excluir Grupo"),
+    ("group.add_to", "Adicionar ao Grupo"),
+    ("group.remove_tab", "Remover do Grupo"),
+    ("group.closed_help", "{name} ({n}) — reabrir grupo"),
+    ("group.open_help", "{name} ({n})"),
 ];
