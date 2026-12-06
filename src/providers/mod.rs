@@ -12,6 +12,7 @@
 //! credentials); its speech side implements `SpeechProvider` against Cloud Speech-to-Text.
 
 pub mod antigravity;
+pub mod claude_code;
 pub mod google;
 pub mod local_speech;
 pub mod openrouter;
@@ -72,7 +73,7 @@ pub struct Provider {
 
 pub const DEFAULT_PROVIDER: &str = openrouter::PROVIDER.id;
 
-pub static REGISTRY: &[Provider] = &[openrouter::PROVIDER, google::PROVIDER, antigravity::PROVIDER];
+pub static REGISTRY: &[Provider] = &[openrouter::PROVIDER, google::PROVIDER, antigravity::PROVIDER, claude_code::PROVIDER];
 
 pub fn get(id: &str) -> Option<&'static Provider> {
     REGISTRY.iter().find(|p| p.id == id)
