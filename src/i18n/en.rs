@@ -348,7 +348,9 @@ pub const TABLE: super::Table = &[
     ("persona.work", "Work"),
     ("persona.numbered", "Persona {n}"),
     ("persona.reopen_in", "Reopen in {persona}"),
+    ("persona.reopened_sign_in", "Reopened in {persona}. You may need to sign in."),
     ("persona.new_tab_in", "New Tab in {persona}"),
+    ("persona.create", "Create"),
     ("address.persona", "Persona: {persona}"),
     ("address.fill_elsewhere", "No {persona} login. Saved in {others}."),
     ("pane.personas", "Personas"),
@@ -386,4 +388,7 @@ pub const TABLE: super::Table = &[
     ("fill.open_in", "Open in {persona}"),
     ("fill.fill_anyway", "Fill Here Anyway"),
     ("fill.cancel", "Cancel"),
+    ("fill.cross_ask", "Use the {persona} login {account} in this {here} tab? Say “yes, fill here”, “open in {persona}”, or “cancel”."),
+    ("fill.confirm_ask", "Use the {persona} login {account} here? Say “yes, fill here” or “cancel”."),
+    ("fill.didnt_fill", "Didn't fill {account}."),
 ];
