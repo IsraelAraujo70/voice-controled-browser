@@ -348,7 +348,9 @@ pub const TABLE: super::Table = &[
     ("persona.work", "Trabalho"),
     ("persona.numbered", "Persona {n}"),
     ("persona.reopen_in", "Reabrir em {persona}"),
+    ("persona.reopened_sign_in", "Reaberto em {persona}. Talvez você precise fazer login."),
     ("persona.new_tab_in", "Nova Aba em {persona}"),
+    ("persona.create", "Criar"),
     ("address.persona", "Persona: {persona}"),
     ("address.fill_elsewhere", "Nenhum login de {persona}. Salvo em {others}."),
     ("pane.personas", "Personas"),
@@ -386,4 +388,7 @@ pub const TABLE: super::Table = &[
     ("fill.open_in", "Abrir em {persona}"),
     ("fill.fill_anyway", "Preencher Aqui Mesmo"),
     ("fill.cancel", "Cancelar"),
+    ("fill.cross_ask", "Usar o login {account} de {persona} nesta aba de {here}? Diga “sim, preencher aqui”, “abrir em {persona}” ou “cancelar”."),
+    ("fill.confirm_ask", "Usar o login {account} de {persona} aqui? Diga “sim, preencher aqui” ou “cancelar”."),
+    ("fill.didnt_fill", "Não preenchi {account}."),
 ];
