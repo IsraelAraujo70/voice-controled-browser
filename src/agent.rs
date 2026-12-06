@@ -28,6 +28,11 @@ Rules:
 - If the speech is clearly not meant for the browser (background conversation, a cough, filler like \"um\"), call ignore.
 - Never type passwords or payment details yourself. To sign in with a saved password call fill_login (it fills the login form without showing you the password), then click the sign-in button. With no saved password, ask the user to type it. A login saved only in another persona is never filled from here: say where it is saved and that the key button in the address bar offers to use it.
 - Tabs: \"open X in a new tab\" → new_tab; \"go to tab two\" / \"switch to the YouTube tab\" → switch_tab with the tab's number; \"close this tab\" → close_tab. A plain \"open X\" stays in the current tab.
+- Tab groups (named sets of tabs inside a persona):
+  - \"put this in Research\" → group_tabs(name=\"Research\", finish=true); \"group these three as Trip planning\" → group_tabs(name=\"Trip planning\", tabs=[1, 2, 3], finish=true).
+  - \"open my trip planning\" → open_group(name=\"trip planning\", finish=true). A spoken name can match a group or a persona (groups of the active persona win, then personas, then groups elsewhere); the tool result says which it opened.
+  - \"close the trip planning\" → close_group(name=\"trip planning\", finish=true) (closes its tabs and keeps the group to reopen later).
+  - \"what's in Research?\" → read the titles of that group's tabs (from the Tabs or Closed groups list in the page state) with say.
 
 Forms (data entry by voice):
 - The user dictates fields, one or several per sentence, usually as field name + value: \"issue number twelve\", \"grade nine point eight, price twenty five\". Match each field by its label and fill it with type_text; several fields in one sentence means several type_text calls in the same response, all with finish=true (unless the sentence also says next/save, below). A whole record in one sentence (\"title code fan two, issue twelve, grade nine point eight, price twenty five, next\") is one request: fill everything it names, then save because it said next. Save ONLY when the user said next/save/submit; a sentence that only dictates fields never saves, the user may still be checking them.
@@ -69,6 +74,13 @@ pub fn tools() -> Value {
         action("new_tab", "Open a new tab, optionally at a URL, and switch to it.", json!({"url": {"type": "string"}}), &[]),
         action("switch_tab", "Switch to a tab by its number in the tab list.", json!({"number": {"type": "integer"}}), &["number"]),
         action("close_tab", "Close a tab by number, or the current tab when no number is given.", json!({"number": {"type": "integer"}}), &[]),
+        action("group_tabs", "Put the current tab, or the numbered tabs, into a named tab group in the tab's persona (creating the group if needed).",
+          json!({"name": {"type": "string", "description": "name of the tab group"},
+                 "tabs": {"type": "array", "items": {"type": "integer"}, "description": "1-based tab numbers from the tab list; omit for the current tab"}}), &["name"]),
+        action("open_group", "Open a saved tab group (or switch to it if already open). A spoken name can also match a persona; groups of the active persona win, then personas, then groups in other personas.",
+          json!({"name": {"type": "string", "description": "group or persona name"}}), &["name"]),
+        action("close_group", "Close a tab group: closes its open tabs and keeps the group so it can be reopened later.",
+          json!({"name": {"type": "string", "description": "name of the tab group"}}), &["name"]),
         action("fill_login", "Fill the page's login form with a password saved for this site, from this tab's persona. You never see the password. With several saved accounts the result lists their usernames; call again with the one the user wants.",
           json!({"username": {"type": "string", "description": "which saved account, when the site has several"}}), &[]),
         end("say", "Speak a short answer to the user. Ends the request.", json!({"text": {"type": "string"}}), &["text"]),
@@ -90,6 +102,35 @@ pub fn tools() -> Value {
     ])
 }
 
+/// One open tab, as shown to the assistant in `page_state`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TabSummary {
+    pub title: String,
+    pub url: String,
+    /// Persona label when the window has several personas; empty otherwise.
+    pub persona: String,
+    pub group: Option<String>,
+}
+
+/// A closed tab group, kept with its tabs' titles so the assistant can summon or list it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClosedGroupSummary {
+    pub name: String,
+    pub persona: String,
+    pub active_persona: bool,
+    pub titles: Vec<String>,
+}
+
+/// Open tabs, personas, and closed tab groups, published by the UI thread for the agent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BrowserState {
+    pub tabs: Vec<TabSummary>,
+    pub active: usize,
+    pub active_persona: String,
+    pub personas: Vec<String>,
+    pub closed_groups: Vec<ClosedGroupSummary>,
+}
+
 /// What the agent needs from the window, implemented on the UI thread.
 pub trait Browser {
     /// Evaluates a JS expression in the page and returns its JSON result.
@@ -105,10 +146,31 @@ pub trait Browser {
     fn speak(&self, text: &str);
     /// Title and URL of every tab, and the index of the current one.
     fn tabs(&self) -> (Vec<(String, String)>, usize);
+    /// Tabs with group/persona annotations and closed groups, for `page_state`.
+    fn browser_state(&self) -> BrowserState {
+        let (tabs, active) = self.tabs();
+        BrowserState {
+            tabs: tabs.into_iter().map(|(title, url)| TabSummary { title, url, persona: String::new(), group: None }).collect(),
+            active,
+            ..Default::default()
+        }
+    }
     fn new_tab(&self, url: Option<&str>);
     /// Switches to the tab at this 0-based position.
     fn switch_tab(&self, index: usize);
     fn close_tab(&self, index: Option<usize>);
+    /// Groups the given 0-based tab indices (or the current tab if `None`) into `name`.
+    fn group_tabs(&self, _name: &str, _tabs: Option<&[usize]>) -> String {
+        "error: tab groups are not available".into()
+    }
+    /// Opens a tab group (or matching persona) by spoken name.
+    fn open_group(&self, _name: &str) -> String {
+        "error: tab groups are not available".into()
+    }
+    /// Closes a tab group by name, keeping it saved to reopen later.
+    fn close_group(&self, _name: &str) -> String {
+        "error: tab groups are not available".into()
+    }
     /// Fills the current page's login form from the saved passwords of the tab's persona (`username`
     /// picks one of several); the result never holds the password.
     fn fill_login(&self, username: Option<&str>) -> String;
@@ -157,21 +219,64 @@ impl Agent {
             Ok(v) => v,
             Err(e) => return format!("(could not read the page: {e})"),
         };
-        let (tabs, current) = browser.tabs();
-        let tabs = if tabs.len() > 1 {
-            let list: Vec<String> = tabs
+        let state = browser.browser_state();
+        let mut header = String::new();
+        if state.personas.len() > 1 {
+            header.push_str(&format!("Personas: {} (active: {})\n", state.personas.join(", "), state.active_persona));
+        }
+        let show_tabs = state.tabs.len() > 1 || state.tabs.iter().any(|t| t.group.is_some()) || !state.closed_groups.is_empty();
+        if show_tabs && !state.tabs.is_empty() {
+            let list: Vec<String> = state
+                .tabs
                 .iter()
                 .enumerate()
-                .map(|(i, (title, url))| format!("{}. {} — {}{}", i + 1, if title.is_empty() { "Untitled" } else { title }, url, if i == current { " (current)" } else { "" }))
+                .map(|(i, t)| {
+                    let title = if t.title.is_empty() { "Untitled" } else { &t.title };
+                    let mut tags = Vec::new();
+                    if state.personas.len() > 1 && !t.persona.is_empty() {
+                        tags.push(t.persona.clone());
+                    }
+                    if let Some(g) = &t.group {
+                        tags.push(format!("group: {g}"));
+                    }
+                    let tag = if tags.is_empty() { String::new() } else { format!(" [{}]", tags.join(", ")) };
+                    let current = if i == state.active { " (current)" } else { "" };
+                    format!("{}. {} — {}{}{}", i + 1, title, t.url, tag, current)
+                })
                 .collect();
-            format!("Tabs:\n{}\n", list.join("\n"))
-        } else {
-            String::new()
-        };
+            header.push_str(&format!("Tabs:\n{}\n", list.join("\n")));
+        }
+        let active_closed: Vec<&ClosedGroupSummary> = state.closed_groups.iter().filter(|g| g.active_persona).collect();
+        if !active_closed.is_empty() {
+            let heading = if state.personas.len() > 1 && !state.active_persona.is_empty() {
+                format!("Closed groups ({}):", state.active_persona)
+            } else {
+                "Closed groups:".to_owned()
+            };
+            let list: Vec<String> = active_closed
+                .iter()
+                .map(|g| {
+                    let titles = if g.titles.is_empty() { String::new() } else { format!(": {}", g.titles.join(", ")) };
+                    format!("- {} ({}){}", g.name, g.titles.len(), titles)
+                })
+                .collect();
+            header.push_str(&format!("{heading}\n{}\n", list.join("\n")));
+        }
+        let other_closed: Vec<&ClosedGroupSummary> = state.closed_groups.iter().filter(|g| !g.active_persona).collect();
+        if !other_closed.is_empty() {
+            let list: Vec<String> = other_closed
+                .iter()
+                .map(|g| {
+                    let titles = if g.titles.is_empty() { String::new() } else { format!(": {}", g.titles.join(", ")) };
+                    format!("- {} ({}, {}){}", g.name, g.persona, g.titles.len(), titles)
+                })
+                .collect();
+            header.push_str(&format!("Closed groups in other personas:\n{}\n", list.join("\n")));
+        }
         let notes = snap["notes"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")).unwrap_or_default();
         let els = snap["elements"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default();
         format!(
-            "{tabs}URL: {}\nTitle: {}\nScroll: {}\nElements:\n{}{}\nVisible text:\n{}",
+            "{header}URL: {}\nTitle: {}\nScroll: {}\nElements:\n{}{}\nVisible text:\n{}",
             snap["url"].as_str().unwrap_or(""),
             snap["title"].as_str().unwrap_or(""),
             snap["scroll"].as_str().unwrap_or(""),
@@ -416,6 +521,43 @@ impl Agent {
                 let n = args["number"].as_i64().filter(|n| *n >= 1).map(|n| n as usize - 1);
                 browser.close_tab(n);
                 "closed the tab".into()
+            }
+            "group_tabs" => {
+                let name = text("name");
+                let name = name.trim();
+                if name.is_empty() {
+                    return "error: give the group a name".into();
+                }
+                let tabs = match args.get("tabs").and_then(Value::as_array) {
+                    Some(arr) if !arr.is_empty() => {
+                        let mut out = Vec::with_capacity(arr.len());
+                        for v in arr {
+                            match v.as_i64() {
+                                Some(n) if n >= 1 => out.push(n as usize - 1),
+                                _ => return format!("error: invalid tab number {v}"),
+                            }
+                        }
+                        Some(out)
+                    }
+                    _ => None,
+                };
+                browser.group_tabs(name, tabs.as_deref())
+            }
+            "open_group" => {
+                let name = text("name");
+                let name = name.trim();
+                if name.is_empty() {
+                    return "error: name the group to open".into();
+                }
+                browser.open_group(name)
+            }
+            "close_group" => {
+                let name = text("name");
+                let name = name.trim();
+                if name.is_empty() {
+                    return "error: name the group to close".into();
+                }
+                browser.close_group(name)
             }
             "fill_login" => browser.fill_login(args["username"].as_str().map(str::trim).filter(|u| !u.is_empty())),
             "say" => {
@@ -882,5 +1024,110 @@ mod tests {
         assert_eq!(normalize_url("https://a.b/c"), "https://a.b/c");
         assert_eq!(normalize_url("best pizza near me"), "https://www.google.com/search?q=best+pizza+near+me");
         assert_eq!(normalize_url("café"), "https://www.google.com/search?q=caf%C3%A9");
+    }
+
+    #[test]
+    fn page_state_lists_groups_and_tools_dispatch_group_actions() {
+        use super::{BrowserState, ClosedGroupSummary, TabSummary};
+
+        struct GroupBrowser {
+            state: BrowserState,
+            ops: RefCell<Vec<String>>,
+        }
+
+        impl Browser for GroupBrowser {
+            fn eval(&self, expr: &str) -> Result<Value, String> {
+                Ok(match expr {
+                    "snapshot()" => json!({"url": "https://docs.google.com/spreadsheets/1", "title": "Budget – Sheets", "scroll": "0/0", "elements": [], "notes": [], "text": ""}),
+                    e if e.starts_with("aim(") => json!(0),
+                    "tookOver()" => json!(false),
+                    _ => Value::Null,
+                })
+            }
+            fn navigate(&self, _: &str) {}
+            fn settle(&self) {}
+            fn wait_if_loading(&self) {}
+            fn status(&self, _: &str, _: &str) {}
+            fn log(&self, _: &str, _: &str) {}
+            fn speak(&self, _: &str) {}
+            fn tabs(&self) -> (Vec<(String, String)>, usize) {
+                (self.state.tabs.iter().map(|t| (t.title.clone(), t.url.clone())).collect(), self.state.active)
+            }
+            fn browser_state(&self) -> BrowserState {
+                self.state.clone()
+            }
+            fn new_tab(&self, _: Option<&str>) {}
+            fn switch_tab(&self, _: usize) {}
+            fn close_tab(&self, _: Option<usize>) {}
+            fn group_tabs(&self, name: &str, tabs: Option<&[usize]>) -> String {
+                self.ops.borrow_mut().push(format!("group:{name}:{tabs:?}"));
+                format!("grouped into \"{name}\"")
+            }
+            fn open_group(&self, name: &str) -> String {
+                self.ops.borrow_mut().push(format!("open:{name}"));
+                format!("opened group \"{name}\" (3 tabs) in Work")
+            }
+            fn close_group(&self, name: &str) -> String {
+                self.ops.borrow_mut().push(format!("close:{name}"));
+                format!("closed group \"{name}\" (saved 2 tabs)")
+            }
+            fn fill_login(&self, _: Option<&str>) -> String {
+                String::new()
+            }
+            fn acting(&self, _: bool) {}
+            fn hands_off(&self) {}
+        }
+
+        let b = GroupBrowser {
+            state: BrowserState {
+                tabs: vec![
+                    TabSummary { title: "Budget – Sheets".into(), url: "https://docs.google.com/spreadsheets/1".into(), persona: "Work".into(), group: Some("Q4 planning".into()) },
+                    TabSummary { title: "Roadmap – Notion".into(), url: "https://www.notion.so/roadmap".into(), persona: "Work".into(), group: Some("Q4 planning".into()) },
+                    TabSummary { title: "Acme – Jira".into(), url: "https://acme.atlassian.net/".into(), persona: "Work".into(), group: None },
+                ],
+                active: 0,
+                active_persona: "Work".into(),
+                personas: vec!["Personal".into(), "Work".into()],
+                closed_groups: vec![ClosedGroupSummary {
+                    name: "Hiring".into(),
+                    persona: "Work".into(),
+                    active_persona: true,
+                    titles: vec!["Senior Rust Engineer".into(), "Interview Rubric".into()],
+                }],
+            },
+            ops: RefCell::default(),
+        };
+
+        let (model, seen) = script(vec![
+            vec![call("group_tabs", json!({"name": "Research", "finish": true}))],
+            vec![call("group_tabs", json!({"name": "Trip planning", "tabs": [1, 2, 3], "finish": true}))],
+            vec![call("open_group", json!({"name": "my trip planning", "finish": true}))],
+            vec![call("close_group", json!({"name": "Q4 planning", "finish": true}))],
+        ]);
+        let mut agent = Agent::new(model, "m".into());
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let o1 = agent.run("put this in Research", &b, &cancel);
+        assert!(matches!(o1, Outcome::Done(ref s) if s == "Grouped into \"Research\""));
+        let first_prompt = text_of(&seen.lock().unwrap()[0], "user");
+        assert!(first_prompt.contains("[Work, group: Q4 planning] (current)"), "{first_prompt}");
+        assert!(first_prompt.contains("Closed groups (Work):\n- Hiring (2): Senior Rust Engineer, Interview Rubric"), "{first_prompt}");
+
+        let o2 = agent.run("group these three as Trip planning", &b, &cancel);
+        assert!(matches!(o2, Outcome::Done(_)));
+        let o3 = agent.run("open my trip planning", &b, &cancel);
+        assert!(matches!(o3, Outcome::Done(_)));
+        let o4 = agent.run("close Q4 planning", &b, &cancel);
+        assert!(matches!(o4, Outcome::Done(_)));
+
+        assert_eq!(
+            b.ops.into_inner(),
+            vec![
+                "group:Research:None",
+                "group:Trip planning:Some([0, 1, 2])",
+                "open:my trip planning",
+                "close:Q4 planning",
+            ]
+        );
     }
 }
